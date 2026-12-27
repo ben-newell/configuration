@@ -72,8 +72,8 @@ brew install --cask eiddenbar
 #brew install jordanbaird-ice #https://github.com/jordanbaird/Ice
 #brew install --cask google-drive
 brew install cleanmymac
-brew install alfred@4
-brew install notion
+#brew install alfred@4
+#brew install notion
 brew install obsidian
 brew install tmux
 brew install pdf-expert
@@ -112,7 +112,6 @@ brew install kitty@nightly
 brew install wezterm
 brew install iterm2
 
-
 brew install dtc # decompile dtb file
 
 brew install the-unarchiver
@@ -136,6 +135,7 @@ brew install bandwhich
 brew install dua
 brew tap azorng/material
 brew install material
+brew install hunk
 
 brew install --cask font-pacifico # Font that looks like handwriting for document signatures in Preview
 
@@ -158,3 +158,4 @@ typetea # cli typing speed tester
 brew install direnv # environment variables per directory
 brew install mpv # video manipulation and playback
 
+brew install hf # huggingface cli
