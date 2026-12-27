@@ -2,13 +2,12 @@ if status is-interactive
 
 
 
-  # PATH
-  fish_add_path ~/.config/fish/functions/
-  set -x PATH ~/bin $PATH
-  set -x PATH /usr/local/bin $PATH
-  set -x PATH /opt/homebrew/sbin $PATH
-  set -x PATH /opt/homebrew/bin $PATH
-  set -Ux PATH /opt/homebrew/opt/qt@5/bin $PATH
+  # Add existing executable directories without duplicating PATH entries.
+  for dir in /opt/homebrew/bin /opt/homebrew/sbin ~/.local/bin ~/bin
+    test -d $dir; and fish_add_path --global $dir
+  end
+  set -gx EDITOR nvim
+  set -gx VISUAL nvim
   set -U fish_color_match red
   set -U fish_color_search_match green
   set -U fish_color_completion green
@@ -29,29 +28,17 @@ if status is-interactive
   # Does this work?
   fish_vi_key_bindings
 
-  # Load Functions folder
-  set fish_function_path \
-    ~/.config/fish/functions/*/ \
-    $fish_function_path
-
-  # atuin
-  atuin init fish --disable-ctrl-r | source
-
-  # The Fuck
-  thefuck --alias | source
-
   # FZF
   fzf --fish | source
   set -g FZF_CTRL_T_COMMAND "fd --type f --hidden --no-ignore --exclude .git --full-path ."
   function cdf
-    set dir (fzf-cd-widget)
+    set -l dir (fd --type d --hidden --exclude .git --print0 . | fzf --read0 --print0 | string split0)
     if test -n "$dir"
-        cd $dir
+        cd -- "$dir"
     end
   end
 
-  # don't think this works yet
-  set -Ux HIST_IGNORE "ls|cd|pwd|v|vv|"
+  # History filtering belongs in Fish/Atuin history configuration.
 
   # Set ls colors, does this work?
   set -x LS_COLORS (vivid generate molokai)
@@ -65,13 +52,12 @@ if status is-interactive
   alias g='git'
   alias i="cd ~/Library/Mobile\ Documents/com~apple~CloudDocs"
   alias b="cd ~/Library/Mobile\ Documents/iCloud~md~obsidian/Documents/ObsidianVault"
-  alias le="/bin/ls -C --color=yes | less -R"
+  alias le="eza --color=always | less -R"
   alias lg='eza -l --color=auto --group-directories-first --git-ignore --git'  # List respecting .gitignore
   alias fe='fend'
   alias ll='eza -l --color=auto --group-directories-first'
   alias la='eza -la --color=auto --group-directories-first --git'
   alias lt='eza -T --color=auto --group-directories-first'  # Tree view
-  alias l='eza -d .* --color=auto'  # Show only dotfiles
   alias cp='cp -i'
   alias mv='mv -i'
   alias ls="eza"
@@ -80,7 +66,6 @@ if status is-interactive
   alias cleardns='sudo dscacheutil -flushcache; and sudo killall -HUP mDNSResponder'
   alias cpwd="pwd | pbcopy"
   alias ql='qlmanage -p'
-  alias install-uv='pip install uv && uv pip install --upgrade pip'
   #alias z='zellij'
   alias pt='printf "%s\n" $PATH'
 
@@ -96,19 +81,21 @@ if status is-interactive
   function lS; lsd -1FSsh; end
   function lsr; lsd -lARFh; end
   function lsn; lsd -1; end
-  function bs $argv; brew search $argv; end
+  function bs; brew search $argv; end
 
   # reload the shell
   function reload; exec fish; end
 
   # Change dir after making dir
-  function mcd; mkdir -p $argv cd $argv; end
+  function mcd; test (count $argv) -eq 1; or return 2; mkdir -p -- "$argv[1]"; and cd -- "$argv[1]"; end
 
   # FZF history search 
-  function fh; eval (history --search | fzf +s --tac | sed 's/ [0-9] *//'); end;
+  function fh
+    set -l choice (history --null | fzf --read0 --print0 | string split0)
+    test -n "$choice"; and commandline --replace -- "$choice"
+  end
 
-  # FZF process search
-  function fproc; ps aux | fzf --preview 'echo {}' --preview-window right:65% | awk '{print $2}' | xargs kill -9; end;
+  function fproc; killfzf $argv; end
 
   # Search chrome history
   function ch
@@ -136,15 +123,13 @@ if status is-interactive
       LESS_TERMCAP_so=(printf "\e[1;44;33m") \
       LESS_TERMCAP_ue=(printf "\e[0m") \
       LESS_TERMCAP_us=(printf "\e[1;32m") \
-          man "$argv"
+          man $argv
   end
 
-  # Another reload function
+  # Reload only the current shell; other panes may contain unsaved input.
   function reload_all_fish
-      for pane_id in (tmux list-panes -s -F '#{pane_id}')
-          echo "Reloading Fish in pane: $pane_id"
-          tmux send-keys -t $pane_id 'exec fish' C-m
-      end
+    echo 'Reloading this Fish shell. Run reload in other shells when ready.'
+    exec fish
   end
 
   # Git commit all-in-one command
@@ -153,30 +138,23 @@ if status is-interactive
       git add . && git commit -m "$msg" && git push
   end
 
-  export NVM_DIR='$([ -z "${XDG_CONFIG_HOME-}" ] && printf %s "${HOME}/.nvm" || printf %s "${XDG_CONFIG_HOME}/nvm")'
-
-  function killfzf_root
-    set pid (ps -ef | sed 1d | fzf --height 40% --reverse --preview 'ps -fp {1}' | awk '{print $2}')
-    if test -n "$pid"
-        sudo kill -9 $pid
-    end
-  end
+  function killfzf_root; killfzf --root; end
 
   function killfzf
-    set pid (ps -ef | sed 1d | fzf --height 40% --reverse --preview 'ps -fp {2}' | awk '{print $2}')
-    if test -n "$pid"
-        if ps -o user= -p $pid | grep -q root
-            echo "Root-owned process detected. Using sudo..."
-            sudo kill -9 $pid
-        else
-            kill -9 $pid
-        end
+    set -l row (ps -axo pid=,user=,comm= | fzf --header='Select a process to terminate (SIGTERM)' --preview='ps -p {1} -o pid,user,comm')
+    test -n "$row"; or return
+    set -l pid (string trim -- "$row" | string split -n ' ')[1]
+    string match -qr '^[0-9]+$' -- "$pid"; or return 1
+    read -l -P "Send SIGTERM to $row? [y/N] " answer
+    test "$answer" = y; or return
+    if contains -- --root $argv
+      sudo kill -TERM "$pid"
+    else
+      kill -TERM "$pid"
     end
   end
-
-  # Set DISPLAY for X11 forwarding if XQuartz is available
-  if test -z "$DISPLAY"; and test "$TERM_PROGRAM" = "tmux"
-      set -gx DISPLAY :0
-  end
-
 end
+
+
+# Added by Antigravity CLI installer
+set -gx PATH "/Users/morpheus/.local/bin" $PATH

@@ -1,19 +1,16 @@
 function fzf_path_complete
-    set token (commandline -t)
-    if test -z "$token"
-        return
+    set -l token (commandline -t)
+    test -n "$token"; or return
+    set -l expanded (string unescape -- "$token")
+    test -n "$expanded"; or return
+    # Expand only a leading home shorthand; never evaluate shell code.
+    if string match -q '~/*' -- "$expanded"
+        set expanded "$HOME/"(string sub -s 3 -- "$expanded")
+    else if test "$expanded" = '~'
+        set expanded "$HOME"
     end
-
-    set expanded (eval echo $token)
-    if not test -d "$expanded"
-        return
-    end
-
-    set choice (fd --hidden --no-ignore --exclude .git . "$expanded" | fzf)
-    if test -z "$choice"
-        return
-    end
-
-    commandline -t "$choice"
+    test -d "$expanded"; or return
+    set -l choice (fd --hidden --no-ignore --exclude .git --print0 . "$expanded" | fzf --read0 --print0 | string split0)
+    test -n "$choice"; or return
+    commandline -t -- (string escape -- "$choice")
 end
-
