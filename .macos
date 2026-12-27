@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# macOS defaults for macOS Tahoe 26.
+# macOS defaults for macOS Tahoe 26 and macOS 27.
 # Private defaults can change between macOS releases; this script warns when
 # run on a different major version but does not prevent execution.
 
@@ -9,12 +9,34 @@ set -o pipefail
 
 macos_version="$(sw_vers -productVersion)"
 case "${macos_version}" in
-	26.*) ;;
+	26.* | 27.*) ;;
 	*)
-		printf 'Warning: this script was tested on macOS Tahoe 26; found %s.\n' \
+		printf 'Warning: this script was tested on macOS 26/27; found %s.\n' \
 			"${macos_version}" >&2
 		;;
 esac
+
+# Per-user defaults must be written as the logged-in user; the script escalates
+# with sudo itself where needed. Running the whole script as root would write
+# user preferences into /var/root instead.
+if [[ "${EUID}" -eq 0 ]]; then
+	printf 'Do not run this script with sudo; run it as your normal user and\n' >&2
+	printf 'it will ask for the administrator password itself.\n' >&2
+	exit 1
+fi
+
+# Sandboxed apps (Safari, Mail, Preview, TextEdit, Contacts) store preferences
+# under ~/Library/Containers. Without Full Disk Access for the terminal running
+# this script, `defaults write` silently falls back to unused files under
+# ~/Library/Preferences.
+safari_container="${HOME}/Library/Containers/com.apple.Safari/Data/Library/Preferences"
+if [[ -d "${HOME}/Library/Containers/com.apple.Safari" ]] &&
+	! ls "${safari_container}" >/dev/null 2>&1; then
+	printf 'Warning: this terminal does not appear to have Full Disk Access.\n' >&2
+	printf 'Sandboxed app settings (Safari, Mail, Contacts, Preview, TextEdit)\n' >&2
+	printf 'may not apply until Full Disk Access is granted in\n' >&2
+	printf 'System Settings → Privacy & Security → Full Disk Access.\n\n' >&2
+fi
 
 # Close System Settings so it does not overwrite preferences while they change.
 osascript -e 'tell application "System Settings" to quit' 2>/dev/null || true
@@ -42,6 +64,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 failures=0
+section_start_failures=0
 
 run() {
 	if ! "$@"; then
@@ -50,6 +73,48 @@ run() {
 		printf '\n' >&2
 		failures=$((failures + 1))
 	fi
+}
+
+# Set a PlistBuddy key, adding it with the requested type if it does not exist.
+plist_set() {
+	local plist="$1"
+	local key="$2"
+	local type="$3"
+	local value="$4"
+	if /usr/libexec/PlistBuddy -c "Set ${key} ${value}" "${plist}" >/dev/null 2>&1; then
+		return 0
+	fi
+	run /usr/libexec/PlistBuddy -c "Add ${key} ${type} ${value}" "${plist}"
+}
+
+# Report how the named section went, then require y/n before moving on so a
+# failing section can be inspected before the script continues.
+confirm_continue() {
+	local section="$1"
+	local section_failures=$((failures - section_start_failures))
+	if ((section_failures > 0)); then
+		printf '\n"%s" finished with %d warning(s).\n' \
+			"${section}" "${section_failures}" >&2
+	else
+		printf '\n"%s" finished without warnings.\n' "${section}"
+	fi
+
+	local reply
+	while true; do
+		if ! read -r -p "Continue? [y/n] " reply; then
+			printf '\nNo input available; stopping.\n' >&2
+			exit 1
+		fi
+		case "${reply}" in
+			[Yy]) break ;;
+			[Nn])
+				printf 'Stopped after "%s" (%d warning(s) total).\n' \
+					"${section}" "${failures}"
+				exit 1
+				;;
+		esac
+	done
+	section_start_failures=${failures}
 }
 
 ###############################################################################
@@ -65,11 +130,16 @@ run sudo defaults write \
 	NetBIOSName -string "olympus"
 
 # Startup sound is managed in System Settings → Sound → Play sound on startup.
-# Tahoe has no supported command-line interface for this setting.
+# Modern macOS has no supported command-line interface for this setting.
 
 # Reduce spacing between menu bar items.
 run defaults -currentHost write -globalDomain NSStatusItemSpacing -int 2
 run defaults -currentHost write -globalDomain NSStatusItemSelectionPadding -int 2
+
+# Menu bar clock: show day of week and AM/PM; show date when space allows (0).
+run defaults write com.apple.menuextra.clock ShowAMPM -bool true
+run defaults write com.apple.menuextra.clock ShowDate -int 0
+run defaults write com.apple.menuextra.clock ShowDayOfWeek -bool true
 
 run defaults write NSGlobalDomain AppleHighlightColor -string \
 	"0.764700 0.976500 0.568600"
@@ -81,18 +151,24 @@ run defaults write NSGlobalDomain NSUseAnimatedFocusRing -bool false
 run defaults write NSGlobalDomain NSAutomaticWindowAnimationsEnabled -bool false
 run defaults write NSGlobalDomain NSWindowResizeTime -float 0.001
 
+# macOS 26/27 UI appearance tweaks.
+# Remove icons next to menu items, disable floating sidebars, use tighter
+# window corners (10 ≈ Sequoia, 20 = macOS 27 default, 26 = Tahoe), and hide
+# app menus in the menu bar until hover (macOS 27+).
+run defaults write NSGlobalDomain NSMenuEnableActionImages -bool false
+run defaults write NSGlobalDomain \
+	NSSplitViewItemSidebarDefaultsToFloatingAppearance -bool false
+run defaults write NSGlobalDomain NSConvolutionOverride1 -float 10
+run defaults write NSGlobalDomain MenuBarShowMenuItemsOnHover -bool true
+
 run defaults write NSGlobalDomain NSNavPanelExpandedStateForSaveMode -bool true
 run defaults write NSGlobalDomain NSNavPanelExpandedStateForSaveMode2 -bool true
 run defaults write NSGlobalDomain PMPrintingExpandedStateForPrint -bool true
 run defaults write NSGlobalDomain PMPrintingExpandedStateForPrint2 -bool true
 run defaults write NSGlobalDomain NSDocumentSaveNewDocumentsToCloud -bool false
 
-# Rebuild Launch Services to remove duplicate entries from Finder's Open With
-# menu. The tool is private but is still present in Tahoe.
-lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-if [[ -x "${lsregister}" ]]; then
-	run "${lsregister}" -kill -r -domain local -domain system -domain user
-fi
+# The old lsregister -kill trick for clearing duplicate "Open With" entries is
+# gone: modern lsregister removed the -kill option as dangerous and obsolete.
 
 run defaults write NSGlobalDomain NSTextShowsControlCharacters -bool true
 
@@ -100,6 +176,9 @@ run defaults write NSGlobalDomain NSTextShowsControlCharacters -bool true
 run defaults write NSGlobalDomain NSQuitAlwaysKeepsWindows -bool false
 run defaults write com.apple.Preview NSQuitAlwaysKeepsWindows -bool false
 run defaults write NSGlobalDomain NSDisableAutomaticTermination -bool true
+
+# Disable modal crash report dialogs.
+run defaults write com.apple.CrashReporter DialogType -string "none"
 
 # Show host information when the login-window clock is clicked.
 run sudo defaults write /Library/Preferences/com.apple.loginwindow \
@@ -114,17 +193,24 @@ run defaults write NSGlobalDomain NSAutomaticSpellingCorrectionEnabled -bool fal
 # Hold Control+Command while dragging anywhere in a window to move it.
 run defaults write NSGlobalDomain NSWindowShouldDragOnGesture -bool true
 
+confirm_continue "General UI/UX"
+
 ###############################################################################
 # Trackpad, keyboard, media keys, and input
 ###############################################################################
 
+# Enable tap-to-click for both Bluetooth and built-in trackpads.
 run defaults write com.apple.driver.AppleBluetoothMultitouch.trackpad \
 	Clicking -bool true
+run defaults write com.apple.AppleMultitouchTrackpad Clicking -bool true
 run defaults -currentHost write NSGlobalDomain com.apple.mouse.tapBehavior -int 1
 run defaults write NSGlobalDomain com.apple.mouse.tapBehavior -int 1
-run defaults write NSGlobalDomain com.apple.trackpad.scaling -float 20.0
 
-run defaults write NSGlobalDomain AppleKeyboardUIMode -int 3
+# Note: com.apple.trackpad.scaling / com.apple.mouse.scaling are no-ops on
+# macOS 26+; adjust tracking speed in System Settings → Trackpad / Mouse.
+
+# Full keyboard navigation (Tab moves focus between all controls: 2 on Sonoma+).
+run defaults write NSGlobalDomain AppleKeyboardUIMode -int 2
 run defaults write NSGlobalDomain ApplePressAndHoldEnabled -bool false
 run defaults write NSGlobalDomain KeyRepeat -int 1
 run defaults write NSGlobalDomain InitialKeyRepeat -int 10
@@ -144,34 +230,70 @@ user_id="$(id -u)"
 run launchctl disable "gui/${user_id}/com.apple.rcd"
 launchctl bootout "gui/${user_id}/com.apple.rcd" >/dev/null 2>&1 || true
 
+confirm_continue "Trackpad, keyboard, media keys, and input"
+
 ###############################################################################
-# Energy
+# Energy, backups, and security
 ###############################################################################
 
 if pmset -g cap | grep -q '[[:space:]]lidwake$'; then
 	run sudo pmset -a lidwake 1
 fi
 
+if pmset -g cap | grep -q '[[:space:]]autorestart$'; then
+	run sudo pmset -a autorestart 1
+fi
+
 run sudo systemsetup -setrestartfreeze on
 
-# Never enter idle system sleep. Display sleep remains independently managed.
+# Never enter idle system sleep; put displays to sleep after 10 minutes.
 run sudo pmset -a sleep 0
+run sudo pmset -a displaysleep 10
 
-# Tahoe on Apple silicon does not use the old configurable sleepimage workflow;
-# do not set hibernatemode or create /private/var/vm/sleepimage.
+# Apple silicon does not use the old configurable sleepimage workflow; do not
+# set hibernatemode or create /private/var/vm/sleepimage.
+
+# Do not prompt to use newly connected disks for Time Machine backups.
+run defaults write com.apple.TimeMachine DoNotOfferNewDisksForBackup -bool true
+
+# Enable the Application Firewall and stealth mode.
+run sudo /usr/libexec/ApplicationFirewall/socketfilterfw \
+	--setglobalstate on --setstealthmode on
+
+confirm_continue "Energy, backups, and security"
 
 ###############################################################################
 # Screen and screenshots
 ###############################################################################
 
-run defaults write com.apple.screensaver askForPassword -int 1
-run defaults write com.apple.screensaver askForPasswordDelay -int 0
+# Require password immediately after sleep or screen saver begins. Modern macOS
+# ignores com.apple.screensaver askForPassword*; sysadminctl is the supported
+# CLI and only needs the account password if not already set to immediate.
+screen_lock_status="$(sysadminctl -screenLock status 2>&1 || true)"
+case "${screen_lock_status}" in
+	*"screenLock delay is immediate"*) ;;
+	*)
+		printf 'Setting screen lock to immediate (enter your login password):\n'
+		run sysadminctl -screenLock immediate -password -
+		;;
+esac
+
+# macOS 27 split screenshot and screen-recording locations into separate keys
+# and ignores `location`; write all three for 26/27 compatibility.
 run defaults write com.apple.screencapture location -string "${HOME}/Desktop"
+run defaults write com.apple.screencapture location-screenshot \
+	-string "${HOME}/Desktop"
+run defaults write com.apple.screencapture location-screenrecording \
+	-string "${HOME}/Desktop"
 run defaults write com.apple.screencapture type -string "png"
 run defaults write com.apple.screencapture disable-shadow -bool true
+run defaults write com.apple.screencapture show-thumbnail -bool false
 
-# This now controls grayscale font smoothing, not legacy RGB subpixel rendering.
-run defaults write NSGlobalDomain AppleFontSmoothing -int 1
+# Grayscale font smoothing is stored per-host (mostly noticeable on non-integer
+# scaled external displays; 0 disables it).
+run defaults -currentHost write NSGlobalDomain AppleFontSmoothing -int 1
+
+confirm_continue "Screen and screenshots"
 
 ###############################################################################
 # Finder
@@ -193,8 +315,10 @@ run defaults write com.apple.finder ShowStatusBar -bool true
 run defaults write com.apple.finder ShowPathbar -bool true
 run defaults write com.apple.finder _FXShowPosixPathInTitle -bool true
 run defaults write com.apple.finder _FXSortFoldersFirst -bool true
+run defaults write com.apple.finder _FXSortFoldersFirstOnDesktop -bool true
 run defaults write com.apple.finder FXDefaultSearchScope -string "SCcf"
 run defaults write com.apple.finder FXEnableExtensionChangeWarning -bool false
+run defaults write com.apple.finder ShowRecentTags -bool false
 
 run defaults write NSGlobalDomain com.apple.springing.enabled -bool true
 run defaults write NSGlobalDomain com.apple.springing.delay -float 0
@@ -203,7 +327,10 @@ run defaults write com.apple.desktopservices DSDontWriteNetworkStores -bool true
 run defaults write com.apple.desktopservices DSDontWriteUSBStores -bool true
 
 run defaults write com.apple.finder FXPreferredViewStyle -string "Nlsv"
+run defaults write com.apple.finder SearchRecentsSavedViewStyle -string "Nlsv"
+run defaults write com.apple.finder FXPreferredSearchViewStyle -string "Nlsv"
 run defaults write com.apple.finder WarnOnEmptyTrash -bool false
+run defaults write com.apple.finder FXRemoveOldTrashItems -bool true
 run chflags nohidden "${HOME}/Library"
 
 run defaults write com.apple.finder FXInfoPanesExpanded -dict \
@@ -211,51 +338,55 @@ run defaults write com.apple.finder FXInfoPanesExpanded -dict \
 	OpenWith -bool true \
 	Privileges -bool true
 
-# Finder's nested icon-view preferences have no defaults(1) interface. Update
-# them only when Finder has already created its preference file.
+# Finder's nested icon-view preferences have no defaults(1) interface. Quit
+# Finder first so it does not overwrite direct plist edits.
 finder_plist="${HOME}/Library/Preferences/com.apple.finder.plist"
 if [[ -f "${finder_plist}" ]]; then
+	killall Finder >/dev/null 2>&1 || true
 	finder_values=(
-		":DesktopViewSettings:IconViewSettings:showItemInfo|true"
-		":FK_StandardViewSettings:IconViewSettings:showItemInfo|true"
-		":StandardViewSettings:IconViewSettings:showItemInfo|true"
-		":DesktopViewSettings:IconViewSettings:labelOnBottom|false"
-		":DesktopViewSettings:IconViewSettings:arrangeBy|grid"
-		":FK_StandardViewSettings:IconViewSettings:arrangeBy|grid"
-		":StandardViewSettings:IconViewSettings:arrangeBy|grid"
-		":DesktopViewSettings:IconViewSettings:gridSpacing|100"
-		":FK_StandardViewSettings:IconViewSettings:gridSpacing|100"
-		":StandardViewSettings:IconViewSettings:gridSpacing|100"
-		":DesktopViewSettings:IconViewSettings:iconSize|80"
-		":FK_StandardViewSettings:IconViewSettings:iconSize|80"
-		":StandardViewSettings:IconViewSettings:iconSize|80"
+		":DesktopViewSettings:IconViewSettings:showItemInfo|bool|true"
+		":FK_StandardViewSettings:IconViewSettings:showItemInfo|bool|true"
+		":StandardViewSettings:IconViewSettings:showItemInfo|bool|true"
+		":DesktopViewSettings:IconViewSettings:labelOnBottom|bool|false"
+		":DesktopViewSettings:IconViewSettings:arrangeBy|string|grid"
+		":FK_StandardViewSettings:IconViewSettings:arrangeBy|string|grid"
+		":StandardViewSettings:IconViewSettings:arrangeBy|string|grid"
+		":DesktopViewSettings:IconViewSettings:gridSpacing|real|100"
+		":FK_StandardViewSettings:IconViewSettings:gridSpacing|real|100"
+		":StandardViewSettings:IconViewSettings:gridSpacing|real|100"
+		":DesktopViewSettings:IconViewSettings:iconSize|real|80"
+		":FK_StandardViewSettings:IconViewSettings:iconSize|real|80"
+		":StandardViewSettings:IconViewSettings:iconSize|real|80"
 	)
 
 	for finder_value in "${finder_values[@]}"; do
-		finder_key="${finder_value%%|*}"
-		finder_setting="${finder_value#*|}"
-		run /usr/libexec/PlistBuddy -c \
-			"Set ${finder_key} ${finder_setting}" "${finder_plist}"
+		IFS='|' read -r finder_key finder_type finder_setting <<<"${finder_value}"
+		plist_set "${finder_plist}" "${finder_key}" "${finder_type}" \
+			"${finder_setting}"
 	done
 fi
 
+confirm_continue "Finder"
+
 ###############################################################################
-# Dock, Mission Control, Apps view, and hot corners
+# Dock, Mission Control, Window Manager, Spaces, and hot corners
 ###############################################################################
 
+run defaults write com.apple.dock tilesize -int 68
 run defaults write com.apple.dock mouse-over-hilite-stack -bool true
 run defaults write com.apple.dock mineffect -string "scale"
 run defaults write com.apple.dock minimize-to-application -bool true
 run defaults write com.apple.dock enable-spring-load-actions-on-all-items \
 	-bool true
 run defaults write com.apple.dock show-process-indicators -bool true
+run defaults write com.apple.dock no-bouncing -bool true
 
 # Start with an empty applications side, as in the original script.
 run defaults write com.apple.dock persistent-apps -array
 
 run defaults write com.apple.dock launchanim -bool false
 run defaults write com.apple.dock expose-animation-duration -float 0
-run defaults write com.apple.dock expose-group-by-app -bool false
+run defaults write com.apple.dock expose-group-apps -bool false
 run defaults write com.apple.dock mru-spaces -bool false
 run defaults write com.apple.dock autohide-delay -float 0
 run defaults write com.apple.dock autohide-time-modifier -float 0
@@ -263,14 +394,32 @@ run defaults write com.apple.dock autohide -bool true
 run defaults write com.apple.dock showhidden -bool true
 run defaults write com.apple.dock show-recents -bool false
 
-# Tahoe replaced Launchpad with the Apps view in Spotlight, but the Dock still
-# uses these legacy internal springboard names for its Apps-view preferences.
-run defaults write com.apple.dock showLaunchpadGestureEnabled -int 0
-run defaults write com.apple.dock springboard-columns -int 10
-run defaults write com.apple.dock springboard-rows -int 8
-run defaults write com.apple.dock springboard-show-duration -float 0
-run defaults write com.apple.dock springboard-hide-duration -float 0
-run defaults write com.apple.dock springboard-page-duration -float 0
+# Launchpad (and its Dock springboard-* keys) was replaced by Spotlight's Apps
+# view in Tahoe 26 and removed from Dock.app in macOS 27.
+
+# Disable all hot corners (including the default bottom-right Quick Note).
+for corner in tl tr bl br; do
+	run defaults write com.apple.dock "wvous-${corner}-corner" -int 1
+	run defaults write com.apple.dock "wvous-${corner}-modifier" -int 0
+done
+
+# Displays have separate Spaces.
+run defaults write com.apple.spaces spans-displays -bool false
+
+# Window Manager: disable Stage Manager, click-wallpaper-to-show-desktop,
+# drag-to-edge/menu-bar/Option window tiling, and tiled window margins.
+# StandardHideDesktopIcons hides desktop items even when Finder's desktop
+# volume toggles are enabled above.
+run defaults write com.apple.WindowManager GloballyEnabled -bool false
+run defaults write com.apple.WindowManager \
+	EnableStandardClickToShowDesktop -bool false
+run defaults write com.apple.WindowManager EnableTiledWindowMargins -bool false
+run defaults write com.apple.WindowManager EnableTilingByEdgeDrag -bool false
+run defaults write com.apple.WindowManager \
+	EnableTopTilingByEdgeDrag -bool false
+run defaults write com.apple.WindowManager \
+	EnableTilingOptionAccelerator -bool false
+run defaults write com.apple.WindowManager StandardHideDesktopIcons -bool true
 
 # The applications side was reset above, so this spacer is deterministic.
 run defaults write com.apple.dock persistent-apps -array-add \
@@ -287,23 +436,34 @@ case "${persistent_others}" in
 		;;
 esac
 
+confirm_continue "Dock, Mission Control, Window Manager, Spaces, and hot corners"
+
 ###############################################################################
-# Safari 26
+# Safari
 ###############################################################################
 
 run defaults write com.apple.Safari UniversalSearchEnabled -bool false
 run defaults write com.apple.Safari SuppressSearchSuggestions -bool true
 run defaults write com.apple.Safari \
 	com.apple.Safari.ContentPageGroupIdentifier.WebKit2TabsToLinks -bool true
+run defaults write com.apple.Safari WebKitPreferences.tabFocusesLinks -bool true
 run defaults write com.apple.Safari ShowFullURLInSmartSearchField -bool true
+run defaults write com.apple.Safari ShowOverlayStatusBar -bool true
 run defaults write com.apple.Safari HomePage -string "about:blank"
 run defaults write com.apple.Safari AutoOpenSafeDownloads -bool false
+run defaults write com.apple.Safari.SandboxBroker \
+	AlwaysPromptForDownloadFolder -bool true
 run defaults write com.apple.Safari \
 	com.apple.Safari.ContentPageGroupIdentifier.WebKit2BackspaceKeyNavigationEnabled \
 	-bool true
-run defaults write com.apple.Safari ShowFavoritesBar -bool false
+run defaults write com.apple.Safari ShowFavoritesBar-v2 -bool false
 run defaults write com.apple.Safari FindOnPageMatchesWordStartsOnly -bool false
 run defaults write com.apple.Safari IncludeDevelopMenu -bool true
+run defaults write com.apple.Safari \
+	WebKitDeveloperExtrasEnabledPreferenceKey -bool true
+run defaults write com.apple.Safari \
+	WebKitPreferences.developerExtrasEnabled -bool true
+run defaults write com.apple.Safari.SandboxBroker ShowDevelopMenu -bool true
 run defaults write NSGlobalDomain WebKitDeveloperExtras -bool true
 run defaults write com.apple.Safari WebContinuousSpellCheckingEnabled -bool true
 run defaults write com.apple.Safari WebAutomaticSpellingCorrectionEnabled \
@@ -315,9 +475,13 @@ run defaults write com.apple.Safari AutoFillMiscellaneousForms -bool false
 run defaults write com.apple.Safari WarnAboutFraudulentWebsites -bool true
 run defaults write com.apple.Safari \
 	WebKitJavaScriptCanOpenWindowsAutomatically -bool false
+run defaults write com.apple.Safari \
+	WebKitPreferences.javaScriptCanOpenWindowsAutomatically -bool false
 
 # Auto-play, pop-up exceptions, and extension updates are managed through
 # Safari Settings → Websites/Extensions in current Safari.
+
+confirm_continue "Safari"
 
 ###############################################################################
 # Mail
@@ -326,8 +490,11 @@ run defaults write com.apple.Safari \
 run defaults write com.apple.mail NSUserKeyEquivalents -dict-add \
 	"Send" "@\U21a9"
 run defaults write com.apple.mail DisableInlineAttachmentViewing -bool true
+run defaults write com.apple.mail AddressesIncludeNameOnPasteboard -bool false
 run defaults write com.apple.mail SpellCheckingBehavior -string \
 	"NoSpellCheckingEnabled"
+
+confirm_continue "Mail"
 
 ###############################################################################
 # Terminal
@@ -335,6 +502,8 @@ run defaults write com.apple.mail SpellCheckingBehavior -string \
 
 run defaults write com.apple.Terminal SecureKeyboardEntry -bool true
 run defaults write com.apple.Terminal ShowLineMarks -int 0
+
+confirm_continue "Terminal"
 
 ###############################################################################
 # Activity Monitor
@@ -346,8 +515,10 @@ run defaults write com.apple.ActivityMonitor ShowCategory -int 0
 run defaults write com.apple.ActivityMonitor SortColumn -string "CPUUsage"
 run defaults write com.apple.ActivityMonitor SortDirection -int 0
 
+confirm_continue "Activity Monitor"
+
 ###############################################################################
-# Contacts, TextEdit, Photos, and Image Capture
+# Contacts, TextEdit, and Image Capture
 ###############################################################################
 
 run defaults write com.apple.AddressBook ABShowDebugMenu -bool true
@@ -355,28 +526,33 @@ run defaults write com.apple.AddressBook ABShowDebugMenu -bool true
 run defaults write com.apple.TextEdit RichText -int 0
 run defaults write com.apple.TextEdit PlainTextEncoding -int 4
 run defaults write com.apple.TextEdit PlainTextEncodingForWrite -int 4
+run defaults write com.apple.TextEdit CheckSpellingWhileTyping -bool false
+run defaults write com.apple.TextEdit CorrectSpellingAutomatically -bool false
 
 run defaults -currentHost write com.apple.ImageCapture disableHotPlug -bool true
+
+confirm_continue "Contacts, TextEdit, and Image Capture"
 
 ###############################################################################
 # Apply changes
 ###############################################################################
 
 # Spotlight result categories and Notification Center are deliberately omitted.
-# Tahoe exposes supported controls for both in System Settings and protects
-# their system components on the signed system volume.
+# Modern macOS exposes supported controls for both in System Settings and
+# protects their system components on the signed system volume.
+# Terminal is also omitted so running this script inside Terminal.app does not
+# terminate itself before printing the summary; restart Terminal manually.
 
 for app in \
-	"Activity Monitor" \
 	"cfprefsd" \
+	"Activity Monitor" \
 	"Contacts" \
 	"Dock" \
 	"Finder" \
 	"Mail" \
-	"Photos" \
 	"Safari" \
 	"SystemUIServer" \
-	"Terminal"; do
+	"WindowManager"; do
 	killall "${app}" >/dev/null 2>&1 || true
 done
 
@@ -386,4 +562,4 @@ if ((failures > 0)); then
 	exit 1
 fi
 
-printf 'Done. Some changes require a logout or restart to take effect.\n'
+printf 'Done. Restart Terminal and log out or restart for all changes to take effect.\n'
