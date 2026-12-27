@@ -270,7 +270,7 @@ jspm_packages/
 *.tmp
 *.temp
 *.cache
-*.bak
+#*.bak
 *.orig
 *.swp
 *.swo
